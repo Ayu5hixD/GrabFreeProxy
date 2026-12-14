@@ -25,20 +25,19 @@ import requests
 from bs4 import BeautifulSoup
 
 # Configuration
-# Configuration
-TIMEOUT = 12
+TIMEOUT = 4
 
 CPU = os.cpu_count() or 4
 
-MAX_CONCURRENT_CHECKS = 30
+MAX_CONCURRENT_CHECKS = min(150, CPU * 40)
 
 CONNECTOR_LIMIT = MAX_CONCURRENT_CHECKS * 3
 
 REQUEST_TIMEOUT_OBJ = aiohttp.ClientTimeout(
-    total=12,
-    connect=8,
-    sock_connect=5,
-    sock_read=8,
+    total=4,
+    connect=3,
+    sock_connect=2,
+    sock_read=3,
 )
 CHECK_URLS = [
     (
@@ -450,10 +449,19 @@ async def runner(complete_list, batch_size=1000):
                 if r:
                     results.append(r)
 
+                if len(results) % 100 == 0 or len(results) == len(complete_list):
+                    print(
+                        f"Checking proxies: {len(results)}/{len(complete_list)} "
+                        f"({len(results) / len(complete_list) * 100:.1f}%)",
+                        end="\r",
+                        flush=True,
+                    )
+
     return results
 
 
 def main():
+    start_time = time.perf_counter()
     result = []
 
     sources = [
@@ -482,6 +490,9 @@ def main():
         for rows in ex.map(fetch, sources):
             result.extend(rows)
 
+    print(f"Total fetched: {len(result)}")
+    print(f"Fetching time: {time.perf_counter() - start_time:.2f}s")
+
     # remove duplicates (ip, port)
     seen = set()
     filtered_list = []
@@ -496,11 +507,21 @@ def main():
             seen.add((ip, port))
             filtered_list.append((ip, port))
     try:
+
+        print(f"Unique proxies: {len(filtered_list)}")
+        print(f"Removed proxies: {len(result) - len(filtered_list)}")
+        print(f"Concurrent checks: {MAX_CONCURRENT_CHECKS}")
+
+        check_start = time.perf_counter()
+
         result = asyncio.run(runner(filtered_list))
     except KeyboardInterrupt:
         print("Interrupted by user")
         return []
 
+
+    print(f"\nChecking time: {time.perf_counter() - check_start:.2f}s")
+    print(f"Total execution time: {time.perf_counter() - start_time:.2f}s")
     return result
 
 
