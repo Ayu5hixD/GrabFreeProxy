@@ -8,23 +8,37 @@ Copyright (c) 2025 snehkr
 This script fetches proxies from multiple sources, checks their availability by attempting to access common websites,
 """
 
-from urllib.request import urlopen
-from urllib.error import URLError, HTTPError
-from operator import itemgetter
-from datetime import datetime, timezone
-import json, requests, aiohttp, re, asyncio, time, ipaddress, os
+import asyncio
+import ipaddress
+import json
+import os
+import re
+import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from operator import itemgetter
+from urllib.error import HTTPError, URLError
+from urllib.request import urlopen
+
+import aiohttp
+import requests
 from bs4 import BeautifulSoup
 
 # Configuration
-TIMEOUT = 5  # seconds
+# Configuration
+TIMEOUT = 12
+
 CPU = os.cpu_count() or 4
-MAX_CONCURRENT_CHECKS = min(150, CPU * 40)
-CONNECTOR_LIMIT = MAX_CONCURRENT_CHECKS * 2
+
+MAX_CONCURRENT_CHECKS = 30
+
+CONNECTOR_LIMIT = MAX_CONCURRENT_CHECKS * 3
+
 REQUEST_TIMEOUT_OBJ = aiohttp.ClientTimeout(
-    sock_connect=2,
-    sock_read=3,
-    total=4,
+    total=12,
+    connect=8,
+    sock_connect=5,
+    sock_read=8,
 )
 CHECK_URLS = [
     (
@@ -52,7 +66,7 @@ async def check_single_url(session, ip, port, website_name, url):
             proxy=f"http://{ip}:{port}",
             timeout=REQUEST_TIMEOUT_OBJ,
         ) as resp:
-            await resp.release()
+            resp.release()
             total_time = int((time.perf_counter() - start) * 1000)
 
             return {
@@ -61,11 +75,11 @@ async def check_single_url(session, ip, port, website_name, url):
                 website_name + "_total_time": total_time,
             }
 
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError as e:
         return {
             website_name + "_status": 408,
-            website_name + "_error": "timeout error",
-            website_name + "_total_time": None,
+            website_name + "_error": (f"timeout error: {type(e).__name__}"),
+            website_name + "_total_time": int((time.perf_counter() - start) * 1000),
         }
 
     except aiohttp.ClientProxyConnectionError:
@@ -86,7 +100,9 @@ async def check_single_url(session, ip, port, website_name, url):
 def verify_ip_port(ip: str, port: str) -> bool:
     """Validate IP address and port."""
     try:
-        ipaddress.ip_address(ip)
+        address = ipaddress.ip_address(ip)
+        if address.version != 4 or not address.is_global:
+            return False
         port_num = int(port)
         return 1 <= port_num <= 65535
     except (ValueError, ipaddress.AddressValueError):
@@ -101,7 +117,7 @@ class Source:
         data = None
         if self.url:
             try:
-                with urlopen(self.url) as handler:
+                with urlopen(self.url, timeout=10) as handler:
                     data = handler.read().decode("utf-8")
             except (HTTPError, URLError):
                 pass
@@ -129,82 +145,14 @@ class Source:
         raise NotImplementedError
 
 
-class FreeProxyWorldList(Source):
-    """Get proxies from freeproxy.world (paginated)"""
-
-    base_url = "https://www.freeproxy.world/"
-    max_pages = 3
-
-    def read_url(self):
-        return self.read_mech_url()
-
-    def get_data(self):
-        result = []
-        seen = set()
-
-        original_url = self.url if hasattr(self, "url") else self.base_url
-
-        for page in range(1, self.max_pages + 1):
-            try:
-                if page == 1:
-                    self.url = self.base_url
-                else:
-                    self.url = f"{self.base_url}?page={page}"
-
-                html = self.read_url()
-                if not html:
-                    continue
-
-                soup = BeautifulSoup(html, "lxml")
-                tbody = soup.find("tbody")
-                if not tbody:
-                    continue
-
-                rows = tbody.find_all("tr")
-
-                for row in rows:
-                    cols = row.find_all("td")
-                    if len(cols) < 7:
-                        continue
-
-                    try:
-                        ip = cols[0].get_text(strip=True)
-                        port = cols[1].get_text(strip=True)
-
-                        ptype = cols[5].get_text(strip=True).lower()
-                        # anonymity = cols[6].get_text(strip=True).lower()
-
-                        # keep only HTTP proxies (optional but recommended)
-                        if "http" not in ptype:
-                            continue
-
-                        if self.ip_pat.match(ip):
-                            key = f"{ip}:{port}"
-                            if key not in seen:
-                                seen.add(key)
-                                result.append((ip, port))
-
-                    except Exception:
-                        continue
-
-            except Exception as e:
-                print(f"⚠️ FreeProxyWorld page {page} error: {e}")
-
-        # restore original URL (clean practice)
-        self.url = original_url
-
-        return result
-
-
 class OpenProxyList(Source):
     """Get proxies from https://github.com/roosterkid/openproxylist"""
 
     url = "https://raw.githubusercontent.com/roosterkid/openproxylist/refs/heads/main/HTTPS_RAW.txt"
 
     def get_data(self):
-        data = self.read_url()
         result = list()
-        if data:
+        if data := self.read_url():
             for line in data.split("\n"):
                 if self.ip_pat.match(line):
                     try:
@@ -373,6 +321,69 @@ class ProxyDailyList(Source):
         return result if result else []
 
 
+class JSONProxySource(Source):
+    """Parse common public JSON proxy feed formats."""
+
+    def get_data(self):
+        response = requests.get(self.url, timeout=15)
+        response.raise_for_status()
+        return self.parse(response.json())
+
+    @classmethod
+    def parse(cls, payload):
+        result = []
+        if isinstance(payload, dict):
+            if "ip" in payload and "port" in payload:
+                protocols = payload.get("protocols", payload.get("protocol", []))
+                if isinstance(protocols, str):
+                    protocols = re.split(r"[, /]+", protocols.lower())
+                if protocols and not any(
+                    str(x).lower() in ("http", "https") for x in protocols
+                ):
+                    return []
+                return [(str(payload["ip"]), str(payload["port"]))]
+            for key in ("proxies", "data", "results", "items", "proxy", "list", "rows"):
+                if key in payload:
+                    result.extend(cls.parse(payload[key]))
+        elif isinstance(payload, list):
+            for item in payload:
+                result.extend(cls.parse(item))
+        elif isinstance(payload, str):
+            for line in payload.splitlines():
+                match = re.fullmatch(
+                    r"(?:(?:https?)://)?(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})",
+                    line.strip(),
+                )
+                if match:
+                    result.append(match.groups())
+        return result
+
+
+class ProxyScrapeList(JSONProxySource):
+    url = "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=ipport&format=json&protocol=http"
+
+
+class ProxMintList(JSONProxySource):
+    """Get Indian HTTP/HTTPS proxies from ProxMint."""
+
+    url = "https://proxmint.com/api/free-proxies" "?country=in&pageSize=200&format=json"
+
+
+class ProxyScraperList(Source):
+    """Get HTTP proxies from ProxyScraper."""
+
+    url = "https://api.proxyscraper.com/v1/http/id.txt"
+
+    def get_data(self):
+        response = requests.get(self.url, timeout=15)
+        response.raise_for_status()
+        return JSONProxySource.parse(response.text)
+
+
+class ProxyScrapeMirror(JSONProxySource):
+    url = "https://cdn.jsdelivr.net/gh/proxyscrape/free-proxy-list@main/proxies/protocols/http/data.json"
+
+
 async def check_proxy(proxy, session, sem, now_iso):
     ip, port = proxy
 
@@ -409,7 +420,6 @@ async def runner(complete_list, batch_size=1000):
     now_iso = datetime.now(timezone.utc).isoformat()
 
     connector = aiohttp.TCPConnector(
-        ssl=False,
         limit=CONNECTOR_LIMIT,
         ttl_dns_cache=86400,
         enable_cleanup_closed=True,
@@ -447,35 +457,39 @@ def main():
     result = []
 
     sources = [
-        FreeProxyList().get_data,
-        OpenProxyList().get_data,
-        ProxyDBList().get_data,
-        FreeProxyWorldList().get_data,
-        ProxyDailyList().get_data,
+        FreeProxyList(),
+        OpenProxyList(),
+        ProxyDBList(),
+        ProxyDailyList(),
+        ProxyScrapeList(),
+        ProxMintList(),
+        ProxyScraperList(),
+        ProxyScrapeMirror(),
     ]
 
+    def fetch(source):
+        name = type(source).__name__
+        try:
+            rows = source.get_data() or []
+            print(f"{name}: {len(rows)} proxies")
+            return rows
+        except Exception as exc:
+            print(f"{name}: {exc}")
+            return []
+
     print("Fetching proxy lists from sources...")
-    print(
-        f"Using up to {CPU} CPU cores for concurrent checks (max {MAX_CONCURRENT_CHECKS} checks at once)"
-    )
-    print(f"Connector limit set to {CONNECTOR_LIMIT}")
-    # print("FreProxyList :", sources[0]())
-    # print("OpenProxyList :", sources[1]())
-    # print("ProxyDBList :", sources[2]())
-    # print("FreeProxyWorldList :", sources[3]())
-    # print("ProxyDailyList :", sources[4]())
-
     with ThreadPoolExecutor(max_workers=len(sources)) as ex:
-        results = list(ex.map(lambda f: f(), sources))
-
-    for r in results:
-        result.extend(r)
+        for rows in ex.map(fetch, sources):
+            result.extend(rows)
 
     # remove duplicates (ip, port)
     seen = set()
     filtered_list = []
 
     for ip, port in result:
+        if not verify_ip_port(ip, port):
+            continue
+        ip, port = str(ipaddress.ip_address(ip)), int(port)
         if (ip, port) in seen:
             continue
         if verify_ip_port(ip, port):
@@ -517,7 +531,7 @@ if __name__ == "__main__":
 
     to_json = {
         "status": "success",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "description": "List of free proxies with status information",
         "author": "snehkr",
         "generated_at": datetime.now(timezone.utc).isoformat(),
