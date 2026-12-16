@@ -3,7 +3,7 @@ name: GrabFreeProxy Scheduled Update
 on:
   workflow_dispatch:
   schedule:
-    - cron: "7,37 * * * *"
+    - cron: "0 */2 * * *"
 
 permissions:
   contents: read
